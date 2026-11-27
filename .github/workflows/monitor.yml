@@ -3,6 +3,10 @@ name: Cineplex Monitor
 on:
   workflow_dispatch:
 
+concurrency:
+  group: cineplex-monitor-state
+  cancel-in-progress: false
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -29,6 +33,25 @@ jobs:
       - name: Install Playwright Chromium
         run: playwright install chromium --with-deps
 
+      # 1. Load previous state.json (if one exists)
+      - name: Restore monitor state
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: monitor-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            monitor-state-
+
+      # 2. Take a fingerprint of state.json BEFORE the script runs
+      - name: Snapshot state before run
+        id: pre_state
+        run: |
+          if [ -f state.json ]; then
+            echo "hash=$(sha256sum state.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          else
+            echo "hash=none" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run monitor (single check)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
@@ -40,3 +63,28 @@ jobs:
           RUN_ONCE: "true"
           PYTHONUNBUFFERED: "1"
         run: python -u movie_monitor.py
+
+      # 3. Compare state.json AFTER the script runs to see if anything changed
+      - name: Check if state changed
+        id: post_state
+        if: always() && steps.pre_state.outcome == 'success'
+        run: |
+          if [ -f state.json ]; then
+            NEW_HASH=$(sha256sum state.json | cut -d' ' -f1)
+          else
+            NEW_HASH="none"
+          fi
+
+          if [ "$NEW_HASH" != "none" ] && [ "$NEW_HASH" != "${{ steps.pre_state.outputs.hash }}" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 4. Only save a new cache entry when state.json actually changed
+      - name: Save monitor state
+        if: always() && steps.post_state.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: monitor-state-${{ github.run_id }}-${{ github.run_attempt }}
