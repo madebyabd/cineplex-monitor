@@ -175,7 +175,7 @@ def classify_error(e: Exception) -> tuple[str, str, str]:
 async def send_telegram(client: httpx.AsyncClient, message: str) -> bool:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     try:
-        resp = await client.post(url, data={"chat_id": CHAT_ID, "text": message})
+        resp = await client.post(url, data={"chat_id": CHAT_ID, "text": message, "disable_web_page_preview": True})
         resp.raise_for_status()
         return True
     except Exception as e:
@@ -318,12 +318,15 @@ async def main() -> None:
 
     proxy_config = None
     if PROXY_SERVER:
-        proxy_config = {"server": PROXY_SERVER}
-        if PROXY_USERNAME:
-            proxy_config["username"] = PROXY_USERNAME
-        if PROXY_PASSWORD:
-            proxy_config["password"] = PROXY_PASSWORD
-        print(f"🌐 Using proxy: {PROXY_SERVER}")
+        proxy_pool = [p.strip() for p in PROXY_SERVER.split(",") if p.strip()]
+        if proxy_pool:
+            selected_proxy = random.choice(proxy_pool)
+            proxy_config = {"server": selected_proxy}
+            if PROXY_USERNAME:
+                proxy_config["username"] = PROXY_USERNAME
+            if PROXY_PASSWORD:
+                proxy_config["password"] = PROXY_PASSWORD
+            print(f"🌐 Using proxy: {selected_proxy} (pool size: {len(proxy_pool)})")
 
     async with httpx.AsyncClient(timeout=10.0) as http_client, async_playwright() as p:
         browser = await p.chromium.launch(headless=True, proxy=proxy_config)
