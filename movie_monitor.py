@@ -23,6 +23,7 @@ PROXY_USERNAME = os.getenv("PROXY_USERNAME")
 PROXY_PASSWORD = os.getenv("PROXY_PASSWORD")
 STATE_FILE = os.getenv("STATE_FILE", "state.json")
 DAILY_SUMMARY_HOUR = int(os.getenv("DAILY_SUMMARY_HOUR", "23"))  # 23 = 11 PM (UTC+6)
+ALARM_WEBHOOK_URL = os.getenv("ALARM_WEBHOOK_URL", "").strip()
 
 if not BOT_TOKEN or not CHAT_ID:
     raise ValueError(
@@ -83,7 +84,9 @@ def load_state() -> dict:
         if isinstance(data, dict):
             state.update(data)
     except Exception as e:
-        print(f"[{log_time()}] Warning: Could not read {STATE_FILE} ({e}); using default state.")
+        print(
+            f"[{log_time()}] Warning: Could not read {STATE_FILE} ({e}); using default state."
+        )
     return state
 
 
@@ -175,12 +178,37 @@ def classify_error(e: Exception) -> tuple[str, str, str]:
 async def send_telegram(client: httpx.AsyncClient, message: str) -> bool:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     try:
-        resp = await client.post(url, data={"chat_id": CHAT_ID, "text": message, "disable_web_page_preview": True})
+        resp = await client.post(
+            url,
+            data={
+                "chat_id": CHAT_ID,
+                "text": message,
+                "disable_web_page_preview": True,
+            },
+        )
         resp.raise_for_status()
         return True
     except Exception as e:
         print(f"[{log_time()}] Telegram error: {e}")
         return False
+
+
+async def trigger_phone_alarm(client: httpx.AsyncClient, retries: int = 3) -> bool:
+    if not ALARM_WEBHOOK_URL:
+        return False
+    for attempt in range(1, retries + 1):
+        try:
+            resp = await client.get(ALARM_WEBHOOK_URL, timeout=15.0)
+            resp.raise_for_status()
+            print(f"[{log_time()}] 🔔 Phone alarm webhook triggered.")
+            return True
+        except Exception as e:
+            print(
+                f"[{log_time()}] Phone alarm error (attempt {attempt}/{retries}): {e}"
+            )
+            if attempt < retries:
+                await asyncio.sleep(2)
+    return False
 
 
 async def block_heavy_resources(route) -> None:
@@ -191,8 +219,15 @@ async def block_heavy_resources(route) -> None:
 
 
 async def create_session(browser):
-    """Create a fresh BrowserContext and Page with heavy visual resources blocked."""
-    context = await browser.new_context(user_agent=USER_AGENT)
+    """Create a fresh BrowserContext and Page with matching UA and resource blocking."""
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{browser.version} Safari/537.36"
+    )
+    context = await browser.new_context(user_agent=ua, locale="en-US")
+    await context.add_init_script(
+        "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+    )
     await context.route("**/*", block_heavy_resources)
     page = await context.new_page()
     return context, page
@@ -223,8 +258,8 @@ async def check_cineplex_dom(page):
 
     _assert_not_waf(await page.title())
 
-    # Give the residential proxy 8 seconds to fully execute JavaScript
-    await asyncio.sleep(8)
+    # Give the residential proxy 4 seconds to fully execute JavaScript
+    await asyncio.sleep(4)
 
     # Re-check title in case JS redirected to a WAF challenge
     _assert_not_waf(await page.title())
@@ -245,7 +280,9 @@ async def check_cineplex_dom(page):
 
         # 1b. Live dynamic branch container (renders when shows exist on the default date)
         if showtimes_sec.find("div", attrs={"aria-live": "polite"}):
-            critical_triggers.append("Active branch container (aria-live='polite') detected!")
+            critical_triggers.append(
+                "Active branch container (aria-live='polite') detected!"
+            )
         else:
             # 1c. Exact placeholder box check ("Bookings open closer to release. Check back soon.")
             placeholder_box = showtimes_sec.select_one(
@@ -258,7 +295,9 @@ async def check_cineplex_dom(page):
                     and box_text.lower()
                     != "bookings open closer to release. check back soon."
                 ):
-                    critical_triggers.append(f"Showtimes status changed to: '{box_text}'")
+                    critical_triggers.append(
+                        f"Showtimes status changed to: '{box_text}'"
+                    )
             elif (
                 "no shows at star cineplex"
                 in showtimes_sec.get_text(" ", strip=True).lower()
@@ -293,11 +332,12 @@ async def check_cineplex_dom(page):
                 critical_triggers.append(f"Hero CTA status changed to: '{span_text}'")
 
     # 3. SECONDARY TARGET: Top Hero Badge ("Coming Soon" -> "Now Showing")
-    eyebrow = soup.find("span", class_="editorial-eyebrow")
-    if eyebrow:
+    eyebrows = hero_sec.find_all("span", class_="editorial-eyebrow") if hero_sec else []
+    for eyebrow in eyebrows:
         eyebrow_raw = eyebrow.get_text(" ", strip=True)
-        if eyebrow_raw and "coming soon" not in eyebrow_raw.lower():
+        if "now showing" in eyebrow_raw.lower():
             critical_triggers.append(f"Top badge changed to: '{eyebrow_raw}'")
+            break
 
     if critical_triggers:
         return True, "\n• ".join(critical_triggers)
@@ -329,13 +369,17 @@ async def main() -> None:
             print(f"🌐 Using proxy: {selected_proxy} (pool size: {len(proxy_pool)})")
 
     async with httpx.AsyncClient(timeout=10.0) as http_client, async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, proxy=proxy_config)
+        browser = await p.chromium.launch(
+            headless=True,
+            proxy=proxy_config,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
         try:
             context, page = await create_session(browser)
             print(f"🟢 Connected. Monitoring DOM for {MOVIE_NAME}...")
 
             checks_since_break = 0
-            next_break_after = random.randint(6, 10)
+            next_break_after = random.randint(16, 24)
             consecutive_errors = 0
 
             while True:
@@ -355,7 +399,14 @@ async def main() -> None:
                             state["last_error_tag"] = None
                             save_state(state)
 
-                        print(f"🚨 {MOVIE_NAME.upper()} TICKETS LIVE! Detected:\n• {reason}")
+                        print(
+                            f"🚨 {MOVIE_NAME.upper()} TICKETS LIVE! Detected:\n• {reason}"
+                        )
+
+                        alarm_task = asyncio.create_task(
+                            trigger_phone_alarm(http_client)
+                        )
+
                         for i in range(1, 11):
                             await send_telegram(
                                 http_client,
@@ -364,6 +415,8 @@ async def main() -> None:
                                 f"👉 Book Now: {TARGET_URL}",
                             )
                             await asyncio.sleep(3)
+
+                        await alarm_task
                         return
 
                     state_changed = False
@@ -414,17 +467,17 @@ async def main() -> None:
                     # SAFETY NET: HUMAN BREAKS & CADENCE RANDOMIZATION
                     # Every 6 to 10 successful checks, pause for 5 to 8 minutes
                     if checks_since_break >= next_break_after:
-                        break_sec = random.randint(300, 480)
+                        break_sec = random.randint(90, 150)
                         print(
                             f"[{log_time()}] ☕ Taking a human safety break "
                             f"({break_sec // 60}m {break_sec % 60}s after {checks_since_break} checks) "
                             "to avoid bot detection..."
                         )
                         checks_since_break = 0
-                        next_break_after = random.randint(6, 10)
+                        next_break_after = random.randint(16, 24)
                         await asyncio.sleep(break_sec)
                     else:
-                        sleep_sec = random.randint(120, 240)
+                        sleep_sec = random.randint(35, 60)
                         print(
                             f"[{log_time()}] No changes for {MOVIE_NAME}. "
                             f"Placeholder intact. Next check in {sleep_sec}s..."
@@ -433,7 +486,7 @@ async def main() -> None:
 
                 except RateLimitedException as e:
                     now = now_local()
-                    cooldown_sec = random.randint(900, 1500)
+                    cooldown_sec = random.randint(180, 300)
                     tag = "🛡️ [RATE LIMITED]"
                     print(f"[{log_time()}] {tag} {e}")
 
@@ -523,11 +576,11 @@ async def main() -> None:
 
                     # Exponential backoff for network/browser glitches
                     if consecutive_errors == 1:
-                        backoff_sec = 60
+                        backoff_sec = 15
                     elif consecutive_errors == 2:
-                        backoff_sec = 180
+                        backoff_sec = 45
                     else:
-                        backoff_sec = random.randint(600, 900)  # 10 to 15 minutes
+                        backoff_sec = random.randint(90, 150)  # 10 to 15 minutes
 
                     print(f"[{log_time()}] Backing off for {backoff_sec}s...")
                     await asyncio.sleep(backoff_sec)
