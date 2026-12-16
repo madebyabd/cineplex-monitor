@@ -378,8 +378,9 @@ async def main() -> None:
             context, page = await create_session(browser)
             print(f"🟢 Connected. Monitoring DOM for {MOVIE_NAME}...")
 
+            cautious_mode = False
             checks_since_break = 0
-            next_break_after = random.randint(16, 24)
+            next_break_after = random.randint(40, 60)
             consecutive_errors = 0
 
             while True:
@@ -464,20 +465,22 @@ async def main() -> None:
                         )
                         return
 
-                    # SAFETY NET: HUMAN BREAKS & CADENCE RANDOMIZATION
-                    # Every 6 to 10 successful checks, pause for 5 to 8 minutes
-                    if checks_since_break >= next_break_after:
-                        break_sec = random.randint(90, 150)
+                    # ADAPTIVE CADENCE: Turbo (25-35s, no breaks) until Cloudflare rate-limits
+                    if cautious_mode and checks_since_break >= next_break_after:
+                        break_sec = random.randint(60, 90)
                         print(
-                            f"[{log_time()}] ☕ Taking a human safety break "
-                            f"({break_sec // 60}m {break_sec % 60}s after {checks_since_break} checks) "
-                            "to avoid bot detection..."
+                            f"[{log_time()}] ☕ Cautious safety break "
+                            f"({break_sec // 60}m {break_sec % 60}s after {checks_since_break} checks)..."
                         )
                         checks_since_break = 0
-                        next_break_after = random.randint(16, 24)
+                        next_break_after = random.randint(40, 60)
                         await asyncio.sleep(break_sec)
                     else:
-                        sleep_sec = random.randint(35, 60)
+                        sleep_sec = (
+                            random.randint(35, 55)
+                            if cautious_mode
+                            else random.randint(25, 35)
+                        )
                         print(
                             f"[{log_time()}] No changes for {MOVIE_NAME}. "
                             f"Placeholder intact. Next check in {sleep_sec}s..."
@@ -527,10 +530,15 @@ async def main() -> None:
                     )
                     await asyncio.sleep(cooldown_sec)
 
-                    # Reset streak & break cadence after a full cooldown
+                    # Switch to cautious mode after a rate limit
+                    cautious_mode = True
                     consecutive_errors = 0
                     checks_since_break = 0
-                    next_break_after = random.randint(6, 10)
+                    next_break_after = random.randint(40, 60)
+                    print(
+                        f"[{log_time()}] 🐢 Switched to cautious cadence "
+                        "(35-55s interval + break every 40-60 checks)."
+                    )
 
                     # Reset entire BrowserContext to clear cookies/session tokens and re-apply resource blocking
                     try:
