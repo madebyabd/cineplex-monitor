@@ -50,7 +50,7 @@ HALL_COL_RANGES: list[tuple[str, str, tuple[int, int]]] = [
 PROFILES = {
     "abdullah": {
         "label": "ABDULLAH (1 SEAT)",
-        "phone": os.getenv("PHONE_NUMBER", "01877683243").strip(),
+        "phone": os.getenv("PHONE_NUMBER", "").strip(),
         "dates": ["20 Dec", "19 Dec", "18 Dec"],
         "halls": [
             ("SKS Tower", "Hall 2"),
@@ -83,7 +83,7 @@ PROFILES = {
     },
     "friend": {
         "label": "FRIEND (4 SEATS)",
-        "phone": os.getenv("FRIEND_PHONE_NUMBER", "01575098543").strip(),
+        "phone": os.getenv("FRIEND_PHONE_NUMBER", "").strip(),
         "dates": ["18 Dec", "19 Dec", "20 Dec"],
         "halls": [
             ("Bashundhara", "Hall 6"),
@@ -993,6 +993,8 @@ async def run_auto_booking(target_url: str | None = None) -> None:
     for p_key in PROFILE_QUEUE:
         if p_key not in PROFILES:
             raise ValueError(f"Unknown profile '{p_key}'. Valid: {list(PROFILES)}")
+        if not PROFILES[p_key]["phone"]:
+            raise ValueError(f"Missing phone number in .env for profile '{p_key}'.")
 
     movie_name = (
         (urlparse(url).path.strip("/").split("/")[-1] or "movie")
