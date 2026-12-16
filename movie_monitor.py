@@ -3,6 +3,7 @@ import json
 import os
 import random
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
@@ -14,6 +15,7 @@ from playwright.async_api import async_playwright
 load_dotenv()
 
 # CONFIGURATION
+AUTO_BOOKING = os.getenv("AUTO_BOOKING", "true").lower() in ("true", "1", "yes")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
 TARGET_URL = os.getenv("TARGET_URL")
@@ -267,7 +269,8 @@ async def check_cineplex_dom(page):
     html = await page.content()
     soup = BeautifulSoup(html, "html.parser")
 
-    critical_triggers = []
+    booking_triggers = []
+    soft_triggers = []
 
     # 1. PRIMARY TARGET: #showtimes Section
     showtimes_sec = soup.find("section", id="showtimes")
@@ -276,34 +279,38 @@ async def check_cineplex_dom(page):
         # 1a. Clickable showtime buttons/links
         stubs = showtimes_sec.find_all(["button", "a"], class_=re.compile(r"stub"))
         if stubs:
-            critical_triggers.append(f"Found {len(stubs)} clickable showtime buttons!")
+            booking_triggers.append(f"Found {len(stubs)} clickable showtime buttons!")
 
-        # 1b. Live dynamic branch container (renders when shows exist on the default date)
-        if showtimes_sec.find("div", attrs={"aria-live": "polite"}):
-            critical_triggers.append(
-                "Active branch container (aria-live='polite') detected!"
-            )
+        # 1c. Live dynamic branch container
+        live_div = showtimes_sec.find("div", attrs={"aria-live": "polite"})
+        if live_div:
+            live_text = live_div.get_text(" ", strip=True).lower()
+            if "bookings open closer to release" not in live_text:
+                booking_triggers.append(
+                    "Active branch container (aria-live='polite') detected!"
+                )
         else:
-            # 1c. Exact placeholder box check ("Bookings open closer to release. Check back soon.")
+            # 1d. Placeholder box text check (soft trigger if no booking UI appeared yet)
             placeholder_box = showtimes_sec.select_one(
                 "div.border-brand-line.bg-brand-surface-2"
             )
             if placeholder_box:
                 box_text = placeholder_box.get_text(" ", strip=True)
-                if (
+                if "no shows at star cineplex" in box_text.lower():
+                    booking_triggers.append(
+                        f"Showtimes status changed to: '{box_text}' (check future dates!)"
+                    )
+                elif (
                     box_text
                     and box_text.lower()
                     != "bookings open closer to release. check back soon."
                 ):
-                    critical_triggers.append(
-                        f"Showtimes status changed to: '{box_text}'"
-                    )
+                    soft_triggers.append(f"Showtimes status changed to: '{box_text}'")
             elif (
                 "no shows at star cineplex"
                 in showtimes_sec.get_text(" ", strip=True).lower()
             ):
-                # Fallback if Star Cineplex changes the box classes when switching to "No shows..."
-                critical_triggers.append(
+                booking_triggers.append(
                     "Showtimes section says 'No shows at Star Cineplex...' (check future dates!)"
                 )
 
@@ -319,30 +326,33 @@ async def check_cineplex_dom(page):
 
         if showtime_link:
             link_text = showtime_link.get_text(" ", strip=True)
-            critical_triggers.append(
+            booking_triggers.append(
                 f"Hero CTA button is live: '{link_text}' (href='#showtimes')"
             )
         elif not locked_span:
-            critical_triggers.append(
-                "Hero CTA locked <span> disappeared (booking button may be active)!"
+            soft_triggers.append(
+                "Hero CTA locked <span> disappeared (monitoring for showtimes)!"
             )
         else:
             span_text = locked_span.get_text(" ", strip=True)
             if span_text and span_text.lower() != "bookings open closer to release":
-                critical_triggers.append(f"Hero CTA status changed to: '{span_text}'")
+                soft_triggers.append(f"Hero CTA status changed to: '{span_text}'")
 
     # 3. SECONDARY TARGET: Top Hero Badge ("Coming Soon" -> "Now Showing")
     eyebrows = hero_sec.find_all("span", class_="editorial-eyebrow") if hero_sec else []
     for eyebrow in eyebrows:
         eyebrow_raw = eyebrow.get_text(" ", strip=True)
         if "now showing" in eyebrow_raw.lower():
-            critical_triggers.append(f"Top badge changed to: '{eyebrow_raw}'")
+            booking_triggers.append(f"Top badge changed to: '{eyebrow_raw}'")
             break
 
-    if critical_triggers:
-        return True, "\n• ".join(critical_triggers)
+    if booking_triggers:
+        return True, "\n• ".join(booking_triggers + soft_triggers), None
 
-    return False, None
+    if soft_triggers:
+        return False, None, "\n• ".join(soft_triggers)
+
+    return False, None, None
 
 
 async def main() -> None:
@@ -382,13 +392,14 @@ async def main() -> None:
             checks_since_break = 0
             next_break_after = random.randint(40, 60)
             consecutive_errors = 0
+            last_soft_reason = None
 
             while True:
                 try:
                     if page.is_closed():
                         context, page = await create_session(browser)
 
-                    is_live, reason = await check_cineplex_dom(page)
+                    is_live, reason, soft_reason = await check_cineplex_dom(page)
                     consecutive_errors = 0
                     checks_since_break += 1
                     now = now_local()
@@ -408,6 +419,24 @@ async def main() -> None:
                             trigger_phone_alarm(http_client)
                         )
 
+                        booking_proc = None
+                        if AUTO_BOOKING:
+                            # Free monitor's headless Chromium RAM before Brave launches
+                            try:
+                                await browser.close()
+                            except Exception:
+                                pass
+                            booking_script = os.path.join(
+                                os.path.dirname(os.path.abspath(__file__)),
+                                "booking.py",
+                            )
+                            print(
+                                f"🎟️ Launching auto-booking subprocess: {booking_script}"
+                            )
+                            booking_proc = await asyncio.create_subprocess_exec(
+                                sys.executable, booking_script, TARGET_URL
+                            )
+
                         for i in range(1, 11):
                             await send_telegram(
                                 http_client,
@@ -418,7 +447,22 @@ async def main() -> None:
                             await asyncio.sleep(3)
 
                         await alarm_task
+                        if booking_proc:
+                            await booking_proc.wait()
                         return
+
+                    if soft_reason and soft_reason != last_soft_reason:
+                        last_soft_reason = soft_reason
+                        print(
+                            f"[{log_time()}] 👀 Status change (not bookable yet): {soft_reason}"
+                        )
+                        await send_telegram(
+                            http_client,
+                            f"👀 [STATUS UPDATE] {MOVIE_NAME}\n"
+                            f"Page changed, but showtimes aren't bookable yet (still monitoring):\n"
+                            f"• {soft_reason}\n\n"
+                            f"🔗 {TARGET_URL}",
+                        )
 
                     state_changed = False
 
@@ -593,7 +637,10 @@ async def main() -> None:
                     print(f"[{log_time()}] Backing off for {backoff_sec}s...")
                     await asyncio.sleep(backoff_sec)
         finally:
-            await browser.close()
+            try:
+                await browser.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
